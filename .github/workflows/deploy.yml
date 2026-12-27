@@ -28,20 +28,35 @@ permissions:
   contents: read
   packages: read
 
+# One deploy per environment at a time.
+concurrency:
+  group: deploy-${{ github.event_name == 'pull_request' && github.ref || inputs.environment || 'development' }}
+  cancel-in-progress: false
+
 jobs:
-  build-and-deploy:
-    name: Build and deploy
+  # Builds the site. Keep publishing steps in the deploy job.
+  build:
+    name: Build
     environment: ${{ inputs.environment || 'development' }}
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-      packages: read
     steps:
+      # Staging and production deploy main or a branch deploy-sdk3-release.yml made for that environment.
+      - name: Check the branch input
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BRANCH: ${{ inputs.branch }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          if [[ "$ENVIRONMENT" == "development" || "$BRANCH" == "main" ]]; then exit 0; fi
+          if [[ "$BRANCH" =~ ^release/sdk3-${ENVIRONMENT}-[0-9A-Za-z.-]+$ ]]; then exit 0; fi
+          echo "::error::Only main or a release/sdk3-${ENVIRONMENT}-<version> branch deploys to ${ENVIRONMENT}."
+          exit 1
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || github.ref }}
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -62,35 +77,44 @@ jobs:
           VITE_SDK3_API_URL: ${{ vars.SDK3_API_URL }}
           VITE_ORIGIN: ${{ vars.ORIGIN }}
 
-      - name: Deployment details check
-        if: (github.ref_name == 'main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
-        run: |
-          echo "Event name: ${{ github.event_name }}"
-          echo "Branch being deployed: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || github.ref_name }}"
-          echo "Full ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/heads/{0}', inputs.branch) || github.ref }}"
-          echo "Target environment: ${{ inputs.environment || 'development' }}"
+      - name: Upload the built site
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: dist/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+  # Publishes the files built above. Keep build steps in the build job.
+  deploy:
+    name: Deploy
+    needs: build
+    if: github.event_name != 'pull_request'
+    environment: ${{ inputs.environment || 'development' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - name: Download the built site
+        uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: dist
 
       - name: Configure AWS credentials
-        if: (github.ref_name == 'main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          # Rollback: static-key auth commented out below (OIDC migration, #NO_JIRA). Re-enable if role-to-assume needs reverting.
-          # aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          # aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ secrets.AWS_REGION || 'us-east-1' }}
 
       - name: Deploy to S3
-        if: (github.ref_name == 'main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
-        run: |
-          aws s3 sync dist/ s3://${{ secrets.S3_MOCK_WEBSITE_BUCKET_NAME }} --delete
-          echo "✅ Deployment complete!"
-          echo "   Branch: ${{ github.event_name == 'workflow_dispatch' && inputs.branch || github.ref_name }}"
-          echo "   Environment: ${{ inputs.environment || 'development' }}"
-          echo "   S3 Bucket: ${{ secrets.S3_MOCK_WEBSITE_BUCKET_NAME }}"
-      
+        env:
+          BUCKET: ${{ secrets.S3_MOCK_WEBSITE_BUCKET_NAME }}
+        run: aws s3 sync dist/ "s3://${BUCKET}" --delete
+
       - name: Invalidate CloudFront cache
-        if: (github.ref_name == 'main' && github.event_name == 'push') || github.event_name == 'workflow_dispatch'
-        run: aws cloudfront create-invalidation --distribution-id ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }} --paths "/*"
-
-
+        env:
+          DISTRIBUTION_ID: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
